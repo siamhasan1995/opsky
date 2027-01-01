@@ -65,7 +65,8 @@ jobs:
           echo "Building package version $VERSION as release $TAG"
 
       - name: Install dependencies
-        run: npm ci
+        run: |
+    npm install --no-audit --no-fund
 
       - name: Build Intel macOS DMG and ZIP
         run: npm run dist:mac-intel
