@@ -20,7 +20,7 @@ jobs:
   build:
     name: Build macOS x86_64 for Ventura 13+
     # Keep this runner label aligned with the Intel macOS runner available to your provider.
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
 
     steps:
