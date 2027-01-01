@@ -1,0 +1,248 @@
+name: Build and release Opensky for macOS Intel
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing version tag to build (for example: v0.9.22 or 0.9.22)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: opensky-macos-intel-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos-intel:
+    name: Build macOS Intel (Ventura 13+)
+    # Use an Intel runner. Do not change this to macos-latest without checking its CPU architecture.
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+
+    steps:
+      - name: Determine release tag
+        id: release
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag="$INPUT_TAG"
+            [[ "$tag" == v* ]] || tag="v${tag}"
+          else
+            tag="${EVENT_REF#refs/tags/}"
+          fi
+
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $tag" >&2
+            echo "Use a tag such as v0.9.22." >&2
+            exit 1
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $tag"
+
+      - name: Diagnose GitHub connectivity
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Runner: $(sw_vers -productVersion), architecture: $(uname -m)"
+          echo "Checking DNS and HTTPS connectivity to GitHub..."
+          for attempt in 1 2 3; do
+            if curl --fail --silent --show-error --location \
+              --connect-timeout 20 --max-time 45 \
+              https://github.com/ -o /dev/null; then
+              echo "GitHub HTTPS connectivity is available."
+              exit 0
+            fi
+            echo "Connectivity check $attempt failed."
+            sleep $((attempt * 15))
+          done
+          echo "::error::Runner cannot reach github.com over HTTPS. This is a runner/network issue, not a source compilation error."
+          exit 1
+
+      - name: Checkout exact release tag with retry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          repo_url="https://github.com/${GITHUB_REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+
+          git init .
+          git remote add origin "$repo_url"
+          git config http.version HTTP/1.1
+          git config http.lowSpeedLimit 1000
+          git config http.lowSpeedTime 60
+
+          fetched=0
+          for attempt in 1 2 3 4 5; do
+            echo "Fetching ${RELEASE_TAG} (attempt ${attempt}/5)..."
+            if git -c "http.extraheader=AUTHORIZATION: basic ${auth}" \
+              -c http.postBuffer=524288000 \
+              fetch --no-tags --depth=1 origin \
+              "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"; then
+              fetched=1
+              break
+            fi
+            echo "Fetch failed; retrying after backoff."
+            sleep $((attempt * 20))
+          done
+
+          if [[ "$fetched" != 1 ]]; then
+            echo "::error::Could not fetch ${RELEASE_TAG}. Check that the tag exists and that the runner can reach github.com:443."
+            exit 1
+          fi
+
+          git checkout --detach "refs/tags/${RELEASE_TAG}"
+          echo "Checked out $(git rev-parse --short HEAD)"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.1
+          cache: npm
+
+      - name: Verify runner architecture and release version
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$(uname -m)" != "x86_64" ]]; then
+            echo "::error::Expected Intel x86_64 runner; got $(uname -m)."
+            exit 1
+          fi
+          version="$(node -p 'require("./package.json").version')"
+          expected="v${version}"
+          if [[ "$RELEASE_TAG" != "$expected" ]]; then
+            echo "::error::Tag ${RELEASE_TAG} does not match package.json version ${version}."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          sw_vers
+          echo "Building Opensky ${version} for macOS x86_64."
+
+      - name: Install build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode-select -p
+          git --version
+          cmake --version
+          python3 --version
+          node --version
+          npm --version
+
+      - name: Validate lockfile and install dependencies
+        run: |
+          node scripts/check-lockfile.js
+          npm ci
+
+      - name: Build Intel native speech and local-model servers
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: '2'
+        run: npm run servers
+
+      - name: Verify native server architecture and deployment target
+        shell: bash
+        run: |
+          set -euo pipefail
+          whisper="vendor/whisper/mac-x64/whisper-server"
+          llama="vendor/llama/mac-x64/llama-server"
+          test -s "$whisper"
+          test -s "$llama"
+          file "$whisper" "$llama"
+          lipo -verify_arch x86_64 "$whisper"
+          lipo -verify_arch x86_64 "$llama"
+          echo "Both native servers contain x86_64 binaries."
+
+      - name: Build unsigned macOS Intel DMG and ZIP
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          CMAKE_BUILD_PARALLEL_LEVEL: '2'
+        run: npm run dist:mac-intel
+
+      - name: Verify packaged application and calculate checksums
+        id: assets
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          dmg="dist/Opensky-${VERSION}-mac-x64.dmg"
+          zip="dist/Opensky-${VERSION}-mac-x64.zip"
+          test -s "$dmg"
+          test -s "$zip"
+
+          unpack="$RUNNER_TEMP/opensky-unpacked"
+          mkdir -p "$unpack"
+          ditto -x -k "$zip" "$unpack"
+          app="$(find "$unpack" -maxdepth 5 -name 'Opensky.app' -type d -print -quit)"
+          if [[ -z "$app" ]]; then
+            echo "::error::Opensky.app was not found inside the ZIP archive."
+            exit 1
+          fi
+
+          echo "Application: $app"
+          /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist"
+          shasum -a 256 "$dmg" "$zip" > dist/SHA256SUMS
+          cat dist/SHA256SUMS
+          echo "dmg=$dmg" >> "$GITHUB_OUTPUT"
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release and upload installers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DMG: ${{ steps.assets.outputs.dmg }}
+          ZIP: ${{ steps.assets.outputs.zip }}
+        run: |
+          set -euo pipefail
+          title="Opensky ${VERSION} — macOS Intel (x86_64)"
+          notes="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes" <<EOF
+          ## Opensky ${VERSION} — macOS Intel
+
+          - Architecture: Intel x86_64
+          - Minimum macOS version: Ventura 13.0
+          - Build target: macOS Ventura 13.7.1 and newer
+          - Installer: DMG
+          - Archive: ZIP
+          - Integrity: SHA-256 checksums included
+
+          **Signing:** This automated build is unsigned and not notarized. macOS may block the first launch; only bypass Gatekeeper if you trust the source and have verified the release.
+
+          **Hardware note:** This is an x86_64 macOS build. Ryzen Hackintosh compatibility depends on the installed macOS kernel, bootloader configuration, and required AMD patches; the GitHub build alone cannot certify hardware compatibility.
+          EOF
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$DMG" "$ZIP" dist/SHA256SUMS --clobber
+          else
+            gh release create "$RELEASE_TAG" "$DMG" "$ZIP" dist/SHA256SUMS \
+              --title "$title" --notes-file "$notes" --verify-tag
+          fi
+
+      - name: Show published release links
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          echo "Release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
+          echo "DMG: https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/Opensky-${VERSION}-mac-x64.dmg"
+          echo "ZIP: https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/Opensky-${VERSION}-mac-x64.zip"
