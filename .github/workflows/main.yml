@@ -1,157 +1,37 @@
-name: Build and release macOS Intel (Hackintosh)
-
-on:
-  push:
-    tags:
-      - 'v*'
-  workflow_dispatch:
-    inputs:
-      release_tag:
-        description: 'Existing Git tag to build and publish (example: v0.9.22)'
-        required: true
-        type: string
-
-permissions:
-  contents: write
-
-concurrency:
-  group: macos-intel-release-${{ github.ref }}
-  cancel-in-progress: false
-
-jobs:
-  build:
-    name: Build macOS x86_64 release for Ventura and newer
-    # Explicit Intel runner: do not use macos-latest (Apple Silicon).
-    runs-on: macos-15-intel
-    timeout-minutes: 90
-    steps:
-      - name: Check out release source
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref }}
-          persist-credentials: false
-
-      - name: Confirm release tag and Intel architecture
-        id: release
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            tag='${{ inputs.release_tag }}'
-          else
-            tag="$GITHUB_REF_NAME"
-          fi
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-            echo "Expected a version tag like v0.9.22, got: $tag" >&2
-            exit 1
-          }
-          [[ "$(uname -m)" == "x86_64" ]] || {
-            echo "This workflow must build on an Intel x86_64 macOS runner." >&2
-            exit 1
-          }
-          version="$(node -p 'require("./package.json").version')"
-          [[ "$tag" == "v$version" ]] || {
-            echo "Tag $tag does not match package.json version $version." >&2
-            exit 1
-          }
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          sw_vers
-          node --version || true
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Confirm Xcode command-line tools are available
-        run: xcode-select -p
-
-      - name: Validate lockfile and install dependencies
-        run: |
-          node scripts/check-lockfile.js
-          npm ci --ignore-scripts
-
-      - name: Build Intel native speech and local-model servers
-        run: npm run servers
-
-      - name: Verify native Intel server outputs
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -x vendor/whisper/mac-x64/whisper-server
-          test -f vendor/whisper/mac-x64/ggml-model.bin
-          test -f vendor/llama/mac-x64/llama-server
-          file vendor/whisper/mac-x64/whisper-server
-          file vendor/llama/mac-x64/llama-server
-
-      - name: Build macOS Intel DMG and ZIP
-        run: npm run dist:mac-intel
-
-      - name: Verify release files
-        id: assets
-        shell: bash
-        env:
-          VERSION: ${{ steps.release.outputs.version }}
-        run: |
-          set -euo pipefail
-          dmg="dist/Opensky-${VERSION}-mac-x64.dmg"
-          zip="dist/Opensky-${VERSION}-mac-x64.zip"
-          test -s "$dmg"
-          test -s "$zip"
-          ditto -x -k "$zip" "$RUNNER_TEMP/opensky-unpacked"
-          app=$(find "$RUNNER_TEMP/opensky-unpacked" -maxdepth 4 -name 'Opensky.app' -print -quit)
-          test -n "$app"
-          /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist" || true
-          shasum -a 256 "$dmg" "$zip" > dist/SHA256SUMS
-          echo "dmg=$dmg" >> "$GITHUB_OUTPUT"
-          echo "zip=$zip" >> "$GITHUB_OUTPUT"
-          cat dist/SHA256SUMS
-
-      - name: Create or update GitHub Release and upload macOS Intel assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ steps.release.outputs.tag }}
-          VERSION: ${{ steps.release.outputs.version }}
-        shell: bash
+          VERSION: ${{ steps.version.outputs.version }}
+          DMG: ${{ steps.assets.outputs.dmg }}
+          ZIP: ${{ steps.assets.outputs.zip }}
         run: |
           set -euo pipefail
           title="Opensky ${VERSION} — macOS Intel (x86_64)"
-          notes_file="$RUNNER_TEMP/release-notes.md"
-          cat > "$notes_file" <<NOTES
-          ## macOS Intel / Hackintosh build
+          notes="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes" <<EOF
+          ## Opensky ${VERSION} — macOS Intel
 
           - Architecture: Intel x86_64
-          - Minimum macOS version: 13.0 (Ventura)
-          - Intended compatibility: macOS Ventura 13.7.1 and newer on supported Intel-compatible Hackintosh systems
-          - Assets: DMG installer, ZIP archive, and SHA256 checksums
+          - Minimum macOS version: Ventura 13.0
+          - Build target: macOS Ventura 13.7.1 and newer
+          - Installer: DMG
+          - Archive: ZIP
+          - Integrity: SHA-256 checksums included
 
-          This build is unsigned unless signing credentials are configured by the repository owner. On first launch, macOS may require the user to approve the app in Privacy & Security.
-          NOTES
+          **Signing:** This automated build is unsigned and not notarized. macOS may block the first launch; only bypass Gatekeeper if you trust the source and have verified the release.
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              "${{ steps.assets.outputs.dmg }}" \
-              "${{ steps.assets.outputs.zip }}" \
-              dist/SHA256SUMS \
-              --clobber
+          **Hardware note:** This is an x86_64 macOS build. Ryzen Hackintosh compatibility depends on the installed macOS kernel, bootloader configuration, and required AMD patches; the GitHub build alone cannot certify hardware compatibility.
+          EOF
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$DMG" "$ZIP" dist/SHA256SUMS --clobber
           else
-            gh release create "$TAG" \
-              "${{ steps.assets.outputs.dmg }}" \
-              "${{ steps.assets.outputs.zip }}" \
-              dist/SHA256SUMS \
-              --title "$title" \
-              --notes-file "$notes_file" \
-              --verify-tag
+            gh release create "$RELEASE_TAG" "$DMG" "$ZIP" dist/SHA256SUMS \
+              --title "$title" --notes-file "$notes" --verify-tag
           fi
 
-      - name: Print download URL
+      - name: Show published release links
         env:
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ steps.release.outputs.tag }}
-          VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          echo "DMG: https://github.com/${GH_REPO}/releases/download/${TAG}/Opensky-${VERSION}-mac-x64.dmg"
-          echo "ZIP: https://github.com/${GH_REPO}/releases/download/${TAG}/Opensky-${VERSION}-mac-x64.zip"
+          echo "Release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
+          echo "DMG: https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/Opensky-${VERSION}-mac-x64.dmg"
+          echo "ZIP: https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/Opensky-${VERSION}-mac-x64.zip"
